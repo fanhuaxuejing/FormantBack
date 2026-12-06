@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="FormantBack processing code.">
+<title>FormantBack: Stealthy Audio Backdoor Attacks on Speaker Recognition via Bounded Constant-shift Formant Compression</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+<header><h1>FormantBack: Stealthy Audio Backdoor Attacks on Speaker Recognition via Bounded Constant-shift Formant Compression</h1></header>
+<section class="code-panel" aria-label="Processing code">
+<div class="code-toolbar">Python</div>
+<pre tabindex="0" aria-label="Python processing code"><code>import numpy as np
+import librosa
+import pyworld as pw
+import parselmouth
+from scipy.interpolate import PchipInterpolator, interp1d
+from scipy.ndimage import gaussian_filter1d, gaussian_filter
+
+DYNAMIC_TARGET_SHIFT_HZ = 200.0
+DYNAMIC_SAFE_HIGH_FREQ = 8000.0
+
+def apply_differential_filter(orig_wav: np.ndarray,
+                              sr: int,
+                              sp_orig: np.ndarray,
+                              sp_new: np.ndarray,
+                              pw_timeaxis: np.ndarray) -&gt; np.ndarray:
+    orig_wav = orig_wav.astype(np.float32)
+    epsilon = 1e-10
+    FRAME_PERIOD_MS = 5.0
+    hop_length = int(sr * FRAME_PERIOD_MS / 1000)
+
+    gain_power = (sp_new + epsilon) / (sp_orig + epsilon)
+    gain_amp = np.sqrt(gain_power)
+
+    gain_amp = gaussian_filter(gain_amp, sigma=(1.0, 0.5))
+
+    n_freq_bins = sp_orig.shape[1]
+    n_fft = (n_freq_bins - 1) * 2
+    D = librosa.stft(orig_wav,
+                     n_fft=n_fft,
+                     hop_length=hop_length,
+                     window=&#x27;hann&#x27;,
+                     center=True)
+    mag, phase = np.abs(D), np.angle(D)
+    n_stft_frames = mag.shape[1]
+
+    stft_timeaxis = np.arange(n_stft_frames) * FRAME_PERIOD_MS / 1000.0
+    pw_fixed_timeaxis = np.arange(len(pw_timeaxis)) * FRAME_PERIOD_MS / 1000.0
+
+    gain_amp_T = gain_amp.T
+
+    interp_func = interp1d(pw_fixed_timeaxis, gain_amp_T,
+                           kind=&#x27;cubic&#x27;, axis=1,
+                           bounds_error=False, fill_value=1.0)
+    aligned_gain = interp_func(stft_timeaxis)
+
+    aligned_gain = np.clip(aligned_gain, 0.3, 8.0)
+
+    new_mag = mag * aligned_gain
+    new_D = new_mag * np.exp(1j * phase)
+
+    new_wav = librosa.istft(new_D,
+                            hop_length=hop_length,
+                            window=&#x27;hann&#x27;,
+                            length=len(orig_wav),
+                            center=True)
+
+    return new_wav
+
+def formantback_trigger(wav: np.ndarray, sr: int,
+                             target_shift_hz: float = DYNAMIC_TARGET_SHIFT_HZ) -&gt; np.ndarray:
+    wav_float64 = wav.astype(np.float64)
+
+    f0, timeaxis = pw.harvest(wav_float64, sr)
+    sp_orig = pw.cheaptrick(wav_float64, f0, timeaxis, sr)
+
+    n_frame, n_freq = sp_orig.shape
+    nyquist = sr / 2
+    orig_freq_norm = np.linspace(0, 1, n_freq)
+
+    snd = parselmouth.Sound(wav_float64, sr)
+    formant = snd.to_formant_burg(time_step=0.01, maximum_formant=5500)
+
+    praat_times = [formant.get_time_from_frame_number(i+1)
+                   for i in range(formant.get_number_of_frames())]
+    f1_track = [formant.get_value_at_time(1, t) for t in praat_times]
+    f2_track = [formant.get_value_at_time(2, t) for t in praat_times]
+
+    def clean_track(track, default_val):
+        track = np.array(track, dtype=np.float64)
+        mask = np.isnan(track)
+        track[mask] = default_val
+        return track
+
+    f1_track = clean_track(f1_track, 500.0)
+    f2_track = clean_track(f2_track, 1500.0)
+
+    f1_aligned = np.interp(timeaxis, praat_times, f1_track)
+    f2_aligned = np.interp(timeaxis, praat_times, f2_track)
+
+    f1_aligned = gaussian_filter1d(f1_aligned, sigma=4)
+    f2_aligned = gaussian_filter1d(f2_aligned, sigma=4)
+
+    sp_new = sp_orig.copy()
+    safe_high_freq = DYNAMIC_SAFE_HIGH_FREQ
+
+    for i in range(n_frame):
+        current_f1 = f1_aligned[i]
+        current_f2 = f2_aligned[i]
+
+        if current_f1 &gt;= current_f2 - 50.0:
+            current_f2 = current_f1 + 50.0
+
+        max_safe_delta = (current_f2 - current_f1) * 0.45
+        delta = min(target_shift_hz, max_safe_delta)
+
+        target_f1 = current_f1 + delta
+        target_f2 = current_f2 - delta
+
+        anchors_hz = [0.0, current_f1, current_f2, safe_high_freq, nyquist]
+        targets_hz = [0.0, target_f1, target_f2, safe_high_freq, nyquist]
+
+        valid_anchors = []
+        valid_targets = []
+        last_anchor = -1.0
+
+        for a, t in zip(anchors_hz, targets_hz):
+            if a &gt; nyquist or t &gt; nyquist:
+                continue
+            if a &gt; last_anchor:
+                valid_anchors.append(a)
+                valid_targets.append(t)
+                last_anchor = a
+
+        for j in range(1, len(valid_targets)):
+            if valid_targets[j] &lt;= valid_targets[j-1]:
+                valid_targets[j] = valid_targets[j-1] + 1e-3
+
+        anchors_norm = np.array(valid_anchors) / nyquist
+        targets_norm = np.array(valid_targets) / nyquist
+
+        targets_norm[-1] = max(targets_norm[-1], 1.0)
+        anchors_norm[-1] = max(anchors_norm[-1], 1.0)
+
+        inverse_warp = PchipInterpolator(targets_norm, anchors_norm)
+
+        query_freqs = inverse_warp(orig_freq_norm)
+        query_freqs = np.clip(query_freqs, 0, 1)
+
+        sp_new[i] = np.interp(query_freqs, orig_freq_norm, sp_orig[i])
+
+    poisoned_wav = apply_differential_filter(wav_float64, sr, sp_orig, sp_new, timeaxis)
+    return poisoned_wav
+</code></pre>
+</section>
+</main>
+</body>
+</html>
